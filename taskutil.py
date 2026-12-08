@@ -9,9 +9,15 @@ Commands
                                   Commit the task dir (git) without pushing.
                                   Does nothing when there's nothing to commit.
   taskutil stale [--dir D ...] [--max-age DAYS] [--mirror-age DAYS] [--no-fetch] [--notify]
+                 [--registry [--awesome-rc F]]
                                   Warn when uncommitted changes or unpushed
                                   commits get old, or a mirror is unreachable
-                                  or has commits this repo lacks. Read-only.
+                                  or has commits this repo lacks. --registry:
+                                  fail when GitHub serves code the registry's
+                                  checksums don't name (tw -I fails), warn when
+                                  code committed in a fleet repo (awesome.rc
+                                  path=) waits unpublished past --max-age.
+                                  Read-only.
   taskutil config check [--taskrc F]
                                   Every `include` in the TASKRC chain must
                                   resolve, as Taskwarrior resolves it; then
@@ -39,7 +45,7 @@ import sys
 import time
 from pathlib import Path
 
-__version__ = '0.5.0'
+__version__ = '0.6.0'
 
 OK, WARN, FAIL = 'ok', 'warn', 'fail'
 EVIL_ORIGIN = 'https://evil.example'
@@ -318,6 +324,190 @@ def stale(dirs, max_age=2 * 86400, mirror_age=7 * 86400, fetch=True, now=None):
     return checks
 
 
+# ── registry: what tw -I installs, and unpublished work ───────────────────────
+# Anti-drift plan guard C (tw:docs/fleet-anti-drift-plan.md). Everything is read at a commit SHA
+# (ls-remote, then raw GitHub at that SHA): a branch URL is cached for ~5 min, and would raise false
+# alarms right after a publish. Only code entries can break an install: tw never checks a :doc.
+
+REGISTRY_REPO = os.environ.get('TW_REGISTRY_REPO', 'linuxcaffe/awesome-taskwarrior')
+RAW = 'https://raw.githubusercontent.com/'
+AWESOME_RC = Path('~/dev/awesome-taskwarrior/awesome.rc').expanduser()
+
+
+def _ls_remote(url, branch):
+    """The SHA of branch at url; '' when the branch isn't there; None when url doesn't answer."""
+    code, out = _git(Path.cwd(), 'ls-remote', url, f'refs/heads/{branch}', timeout=45)
+    if code != 0:
+        return None
+    return out.split()[0] if out else ''
+
+
+def _fetch_url(url):
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=30) as r:
+            return r.read()
+    except Exception:
+        return None
+
+
+def _meta_fields(text):
+    out = {}
+    for line in text.splitlines():
+        if line.startswith('#') or '=' not in line:
+            continue
+        k, v = line.split('=', 1)
+        out.setdefault(k.strip(), v.strip())
+    return out
+
+
+def _meta_entries(f):
+    """(name, type, checksum) per files= entry."""
+    sums = [c.strip() for c in f.get('checksums', '').split(',')]
+    out = []
+    for i, e in enumerate(x for x in f.get('files', '').split(',') if x.strip()):
+        parts = e.strip().split(':')
+        out.append((parts[0], parts[1] if len(parts) > 1 else '', sums[i] if i < len(sums) else ''))
+    return out
+
+
+def _base(f):
+    """(owner, repo, branch) from base_url, or None when it isn't raw GitHub."""
+    base = f.get('base_url', '')
+    parts = base[len(RAW):].split('/') if base.startswith(RAW) else []
+    return (parts[0], parts[1], '/'.join(parts[2:])) if len(parts) >= 3 else None
+
+
+def _sha256(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()
+
+
+def _app_published(name, f):
+    """Does GitHub serve, at the base_url branch's head, the code the registry's checksums name?"""
+    label = f'registry {name}'
+    base = _base(f)
+    if not base:
+        return _check(label, WARN, f"base_url isn't raw GitHub ({f.get('base_url') or 'none'}): not checked")
+    owner, repo, branch = base
+    head = _ls_remote(f'https://github.com/{owner}/{repo}', branch)
+    if head is None:
+        return _check(label, WARN, f'github.com/{owner}/{repo} unreachable: not checked')
+    if not head:
+        return _check(label, WARN, f"base_url's branch {branch} isn't on github.com/{owner}/{repo} "
+                                   f"(a rename redirect may still serve it): point base_url at the real branch")
+    bad, n = [], 0
+    for fname, ftype, want in _meta_entries(f):
+        if ftype == 'doc' or not want:
+            continue
+        n += 1
+        data = _fetch_url(f'{RAW}{owner}/{repo}/{head}/{fname}')
+        if data is None:
+            bad.append(f'{fname} missing')
+        elif _sha256(data) != want:
+            bad.append(f"{fname} doesn't match")
+    if bad:
+        return _check(label, FAIL, f'tw -I {name} fails: {", ".join(bad)} at {branch} {head[:7]}'
+                                   f' (publish: make-awesome.py --push)')
+    if not n:
+        return _check(label, OK, f'no code in files= to check ({branch} {head[:7]})')
+    return _check(label, OK, f'code matches the registry ({_plural(n, "file")}) at {branch} {head[:7]}')
+
+
+def _blob(d, ref, fname):
+    r = subprocess.run(['git', '-C', str(d), 'cat-file', 'blob', f'{ref}:{fname}'], capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def _drift_since(d, ref, fname, want, limit=100):
+    """When fname on ref first stopped matching want: the oldest commit of the newest run that differs."""
+    _, out = _git(d, 'log', f'-n{limit}', '--format=%H %ct', ref, '--', fname)
+    since = None
+    for line in out.splitlines():
+        h, ct = line.split()
+        blob = _blob(d, h, fname)
+        if blob is not None and _sha256(blob) == want:
+            break
+        since = int(ct)
+    return since
+
+
+def _app_unpublished(name, f, d, max_age, now):
+    """Committed on the base_url branch here, but not in the registry yet."""
+    label = f'registry {name} local'
+    base = _base(f)
+    if not base or not Path(d).is_dir():
+        return None
+    branch = base[2]
+    ref = next((r for r in (f'refs/heads/{branch}', f'refs/remotes/origin/{branch}')
+                if _git(d, 'rev-parse', '-q', '--verify', r)[0] == 0), None)
+    if not ref:
+        return _check(label, WARN, f'{d}: no branch {branch} here (base_url names it)')
+    code, docs, oldest = [], [], None
+    for fname, ftype, want in _meta_entries(f):
+        blob = _blob(d, ref, fname)
+        if blob is not None and want and _sha256(blob) == want:
+            continue
+        if ftype == 'doc':
+            docs.append(fname)
+            continue
+        code.append(fname)
+        since = _drift_since(d, ref, fname, want) if want else None
+        if since and (oldest is None or since < oldest):
+            oldest = since
+    if code:
+        age = now - (oldest or now)
+        return _check(label, WARN if age > max_age else OK,
+                      f'{", ".join(code)} changed since the last publish, {_ago(age)} ago'
+                      f' (make-awesome.py --push in {d})')
+    if docs:
+        return _check(label, OK, f'docs changed since the last publish: {", ".join(docs)} (harmless; the next publish brings them)')
+    return _check(label, OK, 'published')
+
+
+def _awesome_repos(rc_path):
+    """{registry name: repo dir} from awesome.rc's path= (named by each repo's .meta)."""
+    import configparser
+    cfg = configparser.ConfigParser()
+    try:
+        cfg.read(rc_path)
+    except configparser.Error:
+        return {}
+    out = {}
+    for section in cfg.sections():
+        d = Path(cfg[section].get('path', '')).expanduser()
+        metas = sorted(d.glob('*.meta')) if cfg[section].get('path') and d.is_dir() else []
+        if metas:
+            out[metas[0].stem] = d
+    return out
+
+
+def registry_check(rc_path=AWESOME_RC, max_age=2 * 86400, now=None):
+    """The published registry against GitHub, app by app, and against the local repos."""
+    from concurrent.futures import ThreadPoolExecutor
+    now = now or time.time()
+    head = _ls_remote(f'https://github.com/{REGISTRY_REPO}', 'main')
+    data = _fetch_url(f'{RAW}{REGISTRY_REPO}/{head}/registry.d/index.json') if head else None
+    try:
+        metas = json.loads(data)['metas']
+        assert isinstance(metas, dict)
+    except Exception:
+        return [_check('registry', FAIL, f"can't read the published registry index (github.com/{REGISTRY_REPO})")]
+    repos = _awesome_repos(rc_path)
+
+    def one(name):
+        f = _meta_fields(metas[name])
+        out = [_app_published(name, f)]
+        if name in repos:
+            local = _app_unpublished(name, f, repos[name], max_age, now)
+            if local:
+                out.append(local)
+        return out
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return [c for group in pool.map(one, sorted(metas)) for c in group]
+
+
 # ── config: include chain ─────────────────────────────────────────────────────
 
 SYSTEM_RC_DIR = Path('/usr/share/taskwarrior')
@@ -451,7 +641,11 @@ def main(argv=None):
                     help='uncommitted changes older than this warn (default 2)')
     st.add_argument('--mirror-age', type=float, default=7, metavar='DAYS',
                     help='unpushed commits older than this warn (default 7)')
-    st.add_argument('--no-fetch', action='store_true', help='skip the mirrors (offline)')
+    st.add_argument('--no-fetch', action='store_true', help='skip the mirrors and the registry (offline)')
+    st.add_argument('--registry', action='store_true',
+                    help="also check the published registry: tw -I installs what it names, local work is published")
+    st.add_argument('--awesome-rc', default=str(AWESOME_RC), metavar='FILE',
+                    help='where fleet app repos are (default ~/dev/awesome-taskwarrior/awesome.rc)')
     st.add_argument('--notify', action='store_true', help='desktop notification when something is wrong')
     st.add_argument('--json', action='store_true')
     cf = sub.add_parser('config', help='Taskwarrior configuration checks').add_subparsers(dest='config_cmd', required=True)
@@ -477,6 +671,8 @@ def main(argv=None):
         return _report(snapshot(a.dir or task_dir(), a.message), a.json)
     if a.cmd == 'stale':
         checks = stale(a.dir or [task_dir()], a.max_age * 86400, a.mirror_age * 86400, not a.no_fetch)
+        if a.registry and not a.no_fetch:
+            checks += registry_check(Path(a.awesome_rc).expanduser(), a.max_age * 86400)
         if a.notify:
             _notify(checks)
         return _report(checks, a.json)

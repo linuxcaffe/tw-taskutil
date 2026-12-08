@@ -1,9 +1,9 @@
 [Unit]
-Description=taskutil daily checks: ~/.task and mirrors current, taskrc includes resolve, holidays/moon/seasons current
+Description=taskutil daily checks: ~/.task and mirrors current, the published registry installs and local fleet work is published, taskrc includes resolve, holidays/moon/seasons current
 
 [Service]
 Type=oneshot
-ExecStart=%h/.local/bin/taskutil stale --notify
+ExecStart=%h/.local/bin/taskutil stale --registry --notify
 ExecStart=%h/.local/bin/taskutil config check --notify
 ExecStart=%h/.local/bin/taskutil events check --notify
 # Exit 1 (warnings) is the point of the check, not a failure of the unit.
